@@ -16,7 +16,7 @@ permissions:
 jobs:
   lint:
     name: Lint
-    runs-on: tenki-standard-medium-4c-8g
+    runs-on: luxor-ubuntu-medium-4c-8g
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Environment
@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [tenki-standard-medium-4c-8g, macos-latest, windows-latest]
+        os: [luxor-ubuntu-medium-4c-8g, macos-latest, windows-latest]
         variant: [default, no-simd, scalar]
         include:
           - variant: default
@@ -82,7 +82,7 @@ jobs:
             flags: ""
           - variant: scalar
             flags: "--no-default-features"
-    runs-on: tenki-standard-medium-4c-8g
+    runs-on: luxor-ubuntu-medium-4c-8g
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Rust
