@@ -118,6 +118,15 @@ fn bench_reconstruct(c: &mut Criterion) {
                 criterion::BatchSize::LargeInput,
             );
         });
+
+        // The same into buffers that already exist.
+        let mut buffers = vec![vec![0u8; SHARD_SIZE]; drop_count];
+        let mut outputs: Vec<Option<&mut [u8]>> =
+            buffers.iter_mut().map(|b| Some(&mut b[..])).collect();
+        outputs.resize_with(DATA_SHARDS + PARITY_SHARDS, || None);
+        group.bench_function(BenchmarkId::new("reconstruct_into", &label), |b| {
+            b.iter(|| rs.reconstruct_into(&template, &mut outputs).unwrap());
+        });
     }
     group.finish();
 }

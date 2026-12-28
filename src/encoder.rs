@@ -138,116 +138,127 @@ impl ReedSolomon {
         self.reconstruct_inner(shards, true)
     }
 
-    /// Mirrors klauspost's `reconstruct` without the inversion-tree cache:
-    /// the k-by-k submatrix inverse is recomputed on every call.
+    /// Rebuilds shards into buffers provided by the caller, without allocating
+    /// or copying any shard.
+    ///
+    /// Both slices must have length [`total_shards()`](Self::total_shards).
+    /// `shards` holds the shards that are present, at least
+    /// [`data_shards()`](Self::data_shards) of them. Every shard with a buffer
+    /// in `outputs` is rebuilt, data or parity, and no others. In particular,
+    /// parity can be rebuilt without rebuilding missing data. Buffers must be as
+    /// long as the shards. Their previous contents do not matter, and they are
+    /// not written to if an error is returned.
+    ///
+    /// ```
+    /// use sia_reed_solomon::ReedSolomon;
+    ///
+    /// let rs = ReedSolomon::new(2, 1)?;
+    /// let mut shards = [*b"some", *b"data", [0; 4]];
+    /// rs.encode(&mut shards)?;
+    ///
+    /// let present = [None, Some(&shards[1]), Some(&shards[2])];
+    /// let mut rebuilt = [0; 4];
+    /// rs.reconstruct_into(&present, &mut [Some(&mut rebuilt[..]), None, None])?;
+    /// assert_eq!(&rebuilt, b"some");
+    /// # Ok::<(), sia_reed_solomon::Error>(())
+    /// ```
+    pub fn reconstruct_into<I, O>(
+        &self,
+        shards: &[Option<I>],
+        outputs: &mut [Option<O>],
+    ) -> Result<()>
+    where
+        I: AsRef<[u8]>,
+        O: AsMut<[u8]>,
+    {
+        let shard_size = self.check_present(shards)?;
+        if outputs.len() != self.total_shards() {
+            return Err(Error::WrongShardCount {
+                expected: self.total_shards(),
+                actual: outputs.len(),
+            });
+        }
+
+        let (wanted, output_slices): (Vec<usize>, Vec<&mut [u8]>) = outputs
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, o)| Some((i, o.as_mut()?.as_mut())))
+            .unzip();
+        if output_slices.iter().any(|o| o.len() != shard_size) {
+            return Err(Error::ShardSizeMismatch);
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+
+        let (sources, input_slices): (Vec<usize>, Vec<&[u8]>) = shards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.as_ref()?.as_ref())))
+            .take(self.data_shards)
+            .unzip();
+
+        // Rows of the encoding matrix express shards in terms of the data. If
+        // the sources are not exactly the data shards, multiplying by the
+        // inverse of their own k-by-k block expresses them in terms of the
+        // sources. The inverse is recomputed on every call; klauspost caches it.
+        let mut rows = self.matrix.select_rows(&wanted);
+        if sources.last() != Some(&(self.data_shards - 1)) {
+            rows = rows.multiply(&self.matrix.select_rows(&sources).invert()?)?;
+        }
+        let coeff_rows: Vec<&[u8]> = (0..wanted.len()).map(|r| rows.row(r)).collect();
+        code_some_shards(&coeff_rows, &input_slices, output_slices);
+        Ok(())
+    }
+
     fn reconstruct_inner(&self, shards: &mut [Option<Vec<u8>>], data_only: bool) -> Result<()> {
+        let shard_size = self.check_present(shards)?;
+        let end = if data_only {
+            self.data_shards
+        } else {
+            self.total_shards()
+        };
+        let mut outputs: Vec<Option<Vec<u8>>> = shards
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i < end && s.is_none()).then(|| vec![0u8; shard_size]))
+            .collect();
+        self.reconstruct_into(shards, &mut outputs)?;
+        for (shard, output) in shards.iter_mut().zip(outputs) {
+            if output.is_some() {
+                *shard = output;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that there are enough shards to rebuild the others. Returns
+    /// their size.
+    fn check_present<T: AsRef<[u8]>>(&self, shards: &[Option<T>]) -> Result<usize> {
         if shards.len() != self.total_shards() {
             return Err(Error::WrongShardCount {
                 expected: self.total_shards(),
                 actual: shards.len(),
             });
         }
-
-        let shard_size = shards
-            .iter()
-            .filter_map(|s| s.as_ref())
-            .map(|s| s.len())
-            .next()
-            .ok_or(Error::TooFewShards {
-                present: 0,
-                needed: self.data_shards,
-            })?;
+        let present: Vec<&[u8]> = shards.iter().flatten().map(|s| s.as_ref()).collect();
+        let too_few = Error::TooFewShards {
+            present: present.len(),
+            needed: self.data_shards,
+        };
+        let Some(shard_size) = present.first().map(|s| s.len()) else {
+            return Err(too_few);
+        };
         if shard_size == 0 {
             return Err(Error::EmptyShard);
         }
-        for shard in shards.iter().flatten() {
-            if shard.len() != shard_size {
-                return Err(Error::ShardSizeMismatch);
-            }
+        if present.iter().any(|s| s.len() != shard_size) {
+            return Err(Error::ShardSizeMismatch);
         }
-
-        let data_missing = (0..self.data_shards).any(|i| shards[i].is_none());
-        let parity_missing = (self.data_shards..self.total_shards()).any(|i| shards[i].is_none());
-        if !data_missing && (data_only || !parity_missing) {
-            return Ok(());
+        if present.len() < self.data_shards {
+            return Err(too_few);
         }
-
-        let present_count = shards.iter().filter(|s| s.is_some()).count();
-        if present_count < self.data_shards {
-            return Err(Error::TooFewShards {
-                present: present_count,
-                needed: self.data_shards,
-            });
-        }
-
-        if data_missing {
-            // Take k present rows of the encoding matrix, invert that k-by-k
-            // block; each row of the inverse is the coefficient vector that
-            // recovers one missing data shard.
-            let mut sub = Matrix::zero(self.data_shards, self.data_shards);
-            let mut sub_indices = Vec::with_capacity(self.data_shards);
-            for (i, shard) in shards.iter().enumerate() {
-                if shard.is_some() && sub_indices.len() < self.data_shards {
-                    sub_indices.push(i);
-                    let row = self.matrix.row(i);
-                    let r = sub_indices.len() - 1;
-                    for (c, &v) in row.iter().take(self.data_shards).enumerate() {
-                        sub.set(r, c, v);
-                    }
-                }
-            }
-            let sub_inv = sub.invert()?;
-
-            let input_slices: Vec<&[u8]> = sub_indices
-                .iter()
-                .map(|&i| shards[i].as_ref().unwrap().as_slice())
-                .collect();
-
-            let missing_data: Vec<usize> = (0..self.data_shards)
-                .filter(|&i| shards[i].is_none())
-                .collect();
-            let coeff_rows: Vec<&[u8]> = missing_data.iter().map(|&d| sub_inv.row(d)).collect();
-
-            let mut outputs: Vec<Vec<u8>> = (0..missing_data.len())
-                .map(|_| vec![0u8; shard_size])
-                .collect();
-            {
-                let out_refs: Vec<&mut [u8]> =
-                    outputs.iter_mut().map(|s| s.as_mut_slice()).collect();
-                code_some_shards(&coeff_rows, &input_slices, out_refs);
-            }
-            for (&d, out) in missing_data.iter().zip(outputs) {
-                shards[d] = Some(out);
-            }
-        }
-
-        if data_only {
-            return Ok(());
-        }
-
-        let missing_parity: Vec<usize> = (self.data_shards..self.total_shards())
-            .filter(|&i| shards[i].is_none())
-            .collect();
-        if missing_parity.is_empty() {
-            return Ok(());
-        }
-        let coeff_rows: Vec<&[u8]> = missing_parity.iter().map(|&p| self.matrix.row(p)).collect();
-
-        let input_slices: Vec<&[u8]> = (0..self.data_shards)
-            .map(|i| shards[i].as_ref().unwrap().as_slice())
-            .collect();
-
-        let mut outputs: Vec<Vec<u8>> = (0..missing_parity.len())
-            .map(|_| vec![0u8; shard_size])
-            .collect();
-        {
-            let out_refs: Vec<&mut [u8]> = outputs.iter_mut().map(|s| s.as_mut_slice()).collect();
-            code_some_shards(&coeff_rows, &input_slices, out_refs);
-        }
-        for (&p, out) in missing_parity.iter().zip(outputs) {
-            shards[p] = Some(out);
-        }
-        Ok(())
+        Ok(shard_size)
     }
 }
 
