@@ -1,6 +1,6 @@
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
-use sia_reed_solomon::ReedSolomon;
+use sia_reed_solomon::{Error, ReedSolomon};
 
 // Shadows the built-in `#[test]` on wasm32 so the tests below also run under
 // wasm-bindgen-test-runner.
@@ -306,6 +306,103 @@ fn cauchy_round_trip() {
     rs.reconstruct(&mut opt).unwrap();
     let rebuilt: Vec<Vec<u8>> = opt.into_iter().map(|s| s.unwrap()).collect();
     assert_eq!(rebuilt, original);
+}
+
+#[test]
+fn reconstruct_into_rebuilds_what_is_asked_for() {
+    const DATA: usize = 4;
+    const TOTAL: usize = 7;
+    let mut rng = StdRng::seed_from_u64(0x1_0070);
+    for rs in [
+        ReedSolomon::new(DATA, TOTAL - DATA).unwrap(),
+        ReedSolomon::new_cauchy(DATA, TOTAL - DATA).unwrap(),
+    ] {
+        for size in [1usize, 63, 4097, 32_769] {
+            let mut shards = make_shards(DATA, TOTAL, size, &mut rng);
+            rs.encode(&mut shards).unwrap();
+
+            for present in 0u32..1 << TOTAL {
+                let inputs: Vec<Option<&[u8]>> = (0..TOTAL)
+                    .map(|i| (present >> i & 1 == 1).then_some(&shards[i][..]))
+                    .collect();
+                // Includes shards that are present.
+                let wanted = rng.random_range(0u32..1 << TOTAL);
+
+                // One buffer, not aligned, and full of garbage.
+                let mut buffer = vec![0xa5u8; 1 + TOTAL * size];
+                let mut outputs: Vec<Option<&mut [u8]>> = buffer[1..]
+                    .chunks_mut(size)
+                    .enumerate()
+                    .map(|(i, b)| (wanted >> i & 1 == 1).then_some(b))
+                    .collect();
+                let result = rs.reconstruct_into(&inputs, &mut outputs);
+                let enough = present.count_ones() as usize >= DATA;
+                assert_eq!(result.is_ok(), enough, "present={present:b}");
+
+                assert_eq!(buffer[0], 0xa5);
+                for (i, got) in buffer[1..].chunks(size).enumerate() {
+                    if enough && wanted >> i & 1 == 1 {
+                        assert!(
+                            got == shards[i],
+                            "shard {i}, present={present:b}, wanted={wanted:b}, size={size}"
+                        );
+                    } else {
+                        assert!(
+                            got.iter().all(|b| *b == 0xa5),
+                            "shard {i} was written to, present={present:b}, wanted={wanted:b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reconstruct_into_checks_its_arguments() {
+    let rs = ReedSolomon::new(2, 2).unwrap();
+    let shard = [1u8; 8];
+    let present = [Some(&shard[..]), None, Some(&shard[..]), None];
+    let try_with = |inputs: &[Option<&[u8]>], len: usize, count: usize| {
+        let mut buffers = vec![vec![7u8; len]; count];
+        let mut outputs: Vec<Option<&mut [u8]>> =
+            buffers.iter_mut().map(|b| Some(&mut b[..])).collect();
+        let result = rs.reconstruct_into(inputs, &mut outputs);
+        let untouched = buffers.iter().flatten().all(|b| *b == 7);
+        assert_eq!(result.is_err(), untouched);
+        result
+    };
+    assert!(try_with(&present, 8, 4).is_ok());
+    assert!(matches!(
+        try_with(&present, 7, 4),
+        Err(Error::ShardSizeMismatch)
+    ));
+    assert!(matches!(
+        try_with(&present, 8, 3),
+        Err(Error::WrongShardCount {
+            expected: 4,
+            actual: 3
+        })
+    ));
+    assert!(matches!(
+        try_with(&present[..3], 8, 4),
+        Err(Error::WrongShardCount { .. })
+    ));
+    let uneven = [Some(&shard[..]), None, Some(&shard[..7]), None];
+    assert!(matches!(
+        try_with(&uneven, 8, 4),
+        Err(Error::ShardSizeMismatch)
+    ));
+    let empty = [Some(&shard[..0]); 4];
+    assert!(matches!(try_with(&empty, 8, 4), Err(Error::EmptyShard)));
+    let one = [None, Some(&shard[..]), None, None];
+    assert!(matches!(
+        try_with(&one, 8, 4),
+        Err(Error::TooFewShards {
+            present: 1,
+            needed: 2
+        })
+    ));
 }
 
 #[test]

@@ -132,6 +132,15 @@ impl Matrix {
         out
     }
 
+    /// The given rows, in the given order.
+    pub fn select_rows(&self, rows: &[usize]) -> Matrix {
+        let mut out = Matrix::zero(rows.len(), self.cols);
+        for (r, &from) in rows.iter().enumerate() {
+            out.data[r * self.cols..][..self.cols].copy_from_slice(self.row(from));
+        }
+        out
+    }
+
     fn swap_rows(&mut self, r1: usize, r2: usize) {
         if r1 == r2 {
             return;

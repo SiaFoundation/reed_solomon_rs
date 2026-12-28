@@ -30,6 +30,9 @@ opt[15] = None;
 rs.reconstruct(&mut opt)?;
 ```
 
+`reconstruct_into` borrows the shards that are present and rebuilds others into
+buffers of yours, without allocating or copying shards.
+
 ## Features
 
 | Feature    | Default | Effect                                                          |
